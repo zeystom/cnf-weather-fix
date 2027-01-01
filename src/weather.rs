@@ -3,11 +3,17 @@
 //! Adapted for `cnf` + `cnf-loader` from `sov87/larp-weather-fix` and `viper-mods/mod-weather-fix`
 //! (GPL-3.0-or-later). Leaves `handoff_to_dynamic` (`0x2370C10`), `eval_offset_hours` (`0x2370E40`),
 //! `update_overtime` (`0x2371B40`), and `update_dynamic+0x150` (`0x23710A0`) to `cnf.exe`'s own
-//! built-in hooks, while installing all remaining fixes (`SET_WEATHER_TYPE` `bPersist=0` patch,
-//! seasonal `DayPattern` equivalence lookup, `CLEAR_WEATHER_TYPE_PERSIST` mid-overtime clear,
-//! day-0 wraparound fix, `_RESET_WEATHER_OVERRIDES` implementation, Story Seasons chapter sync,
-//! and the free-roam orphaned-lock watchdog).
+//! built-in hooks, while installing all remaining fixes.
+//!
+//! v0.1.1 improvements:
+//! - Trainer-aware lock provenance: distinguishes weather locks left behind by missions or loaded
+//!   from bugged saves vs. weather manually set in free roam via a trainer (e.g. ViceMenu), so
+//!   autosaves and free-roam timers no longer override trainer-chosen weather.
+//! - Smooth overtime blend (default 25s) into live scheduled dynamic weather when releasing an
+//!   orphaned mission/save-loaded lock, avoiding abrupt sky snaps.
+//! - Configurable `cnf_weather_fix.ini` next to `cnf_weather_fix.dll`.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -20,10 +26,6 @@ const EXPECTED_PE_TIMESTAMP: u32 = 0x6AF7_83D4;
 const MAX_WEATHER_TYPES: usize = 256;
 const MAX_SUBSEASONS: usize = 8;
 
-const POST_MISSION_GRACE_SEC: f32 = 15.0;
-const POST_SAVE_GRACE_SEC: f32 = 30.0;
-const FREEROAM_TIMEOUT_SEC: f32 = 120.0;
-const RECENT_WINDOW: Duration = Duration::from_secs(600);
 const CLOCK_RUNNING_WINDOW: Duration = Duration::from_secs(5);
 
 // Function RVAs (not hooked by cnf.exe)
@@ -33,15 +35,16 @@ const RVA_RESET_WEATHER_OVERRIDES: usize = 0x3E8_FC40;
 const RVA_FIND_WEATHER_IN_SEASON: usize = 0x237_0A60;
 const RVA_GET_PREV_DAY_PATTERN: usize = 0x237_0F00;
 const RVA_UPDATE_DYNAMIC: usize = 0x237_0F50;
-const RVA_WEATHER_CLOCK_SAVE: usize = 0x288_0CB0;
 const RVA_WEATHER_CLOCK_LOAD: usize = 0x288_0D50;
 
 // Helper call RVAs
 const CALL_LOCK_MUTEX: usize = 0x000_4B40;
 const CALL_UNLOCK_MUTEX: usize = 0x4D9_DAB0;
 const CALL_CONDITION_IS_ACTIVE: usize = 0x00F_CE80;
+const CALL_EVAL_DYNAMIC_AT_DATE: usize = 0x158_12E0;
 const CALL_SET_WEATHER_CYCLE_SEASON: usize = 0x237_0890;
 const CALL_CLEAR_FORCED_WEATHER: usize = 0x237_0E70;
+const CALL_START_OVERTIME_WEATHER: usize = 0x237_0EB0;
 const CALL_ADD_SECONDS: usize = 0x51A_CFB0;
 const CALL_ADD_DAYS: usize = 0x51A_D0A0;
 const CALL_EPOCH_SECONDS: usize = 0x535_1DC0;
@@ -96,8 +99,255 @@ fn subseason_label(ci: u32, si: u32) -> &'static str {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Configuration (`cnf_weather_fix.ini`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    pub story_seasons: bool,
+    pub watchdog: bool,
+    pub post_mission_grace_sec: f32,
+    pub post_load_grace_sec: f32,
+    /// `0.0` (default) = never override weather manually set in free roam (e.g. via ViceMenu).
+    pub freeroam_manual_timeout_sec: f32,
+    /// Smooth overtime blend duration (seconds) when releasing an orphaned lock (`0.0` = instant).
+    pub smooth_release_sec: f32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            story_seasons: true,
+            watchdog: true,
+            post_mission_grace_sec: 15.0,
+            post_load_grace_sec: 30.0,
+            freeroam_manual_timeout_sec: 0.0,
+            smooth_release_sec: 25.0,
+        }
+    }
+}
+
+const DEFAULT_INI: &str = "\
+; cnf-weather-fix configuration
+[weather]
+; Automatically advance seasons (Winter -> Spring -> Summer -> Autumn) with Story Chapters 1-5
+story_seasons = 1
+
+; Release orphaned weather locks left behind after missions or loaded from previously bugged saves
+watchdog = 1
+post_mission_grace_sec = 15
+post_load_grace_sec = 30
+
+; Timeout in seconds for weather locks set manually in free roam (e.g. via ViceMenu / trainer).
+; 0 = keep manual trainer weather indefinitely until you clear it or start a mission.
+freeroam_manual_timeout_sec = 0
+
+; Smooth transition duration (in real seconds) when releasing an orphaned lock back to dynamic weather
+smooth_release_sec = 25
+";
+
+static CONFIG: OnceLock<Config> = OnceLock::new();
+
+fn cfg() -> Config {
+    *CONFIG.get_or_init(Config::default)
+}
+
+fn parse_ini(text: &str) -> Config {
+    let mut c = Config::default();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.split([';', '#']).next().unwrap_or("").trim().to_ascii_lowercase();
+        let parse_bool = |s: &str| matches!(s, "1" | "true" | "on" | "yes");
+        match key.as_str() {
+            "story_seasons" => c.story_seasons = parse_bool(&val),
+            "watchdog" => c.watchdog = parse_bool(&val),
+            "post_mission_grace_sec" => {
+                if let Ok(n) = val.parse::<f32>() && n >= 1.0 {
+                    c.post_mission_grace_sec = n;
+                }
+            }
+            "post_load_grace_sec" => {
+                if let Ok(n) = val.parse::<f32>() && n >= 1.0 {
+                    c.post_load_grace_sec = n;
+                }
+            }
+            "freeroam_manual_timeout_sec" => {
+                if let Ok(n) = val.parse::<f32>() && n >= 0.0 {
+                    c.freeroam_manual_timeout_sec = n;
+                }
+            }
+            "smooth_release_sec" => {
+                if let Ok(n) = val.parse::<f32>() && n >= 0.0 {
+                    c.smooth_release_sec = n;
+                }
+            }
+            _ => {}
+        }
+    }
+    c
+}
+
+pub fn load_or_create_ini(path: &Path) {
+    let c = match std::fs::read_to_string(path) {
+        Ok(txt) => parse_ini(&txt),
+        Err(_) => {
+            let _ = std::fs::write(path, DEFAULT_INI);
+            Config::default()
+        }
+    };
+    let _ = CONFIG.set(c);
+}
+
+// ---------------------------------------------------------------------------
+// Lock provenance state machine
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LockOrigin {
+    None,
+    /// Lock was active during a mission or atmosphere preset and lingered after it ended.
+    MissionOrPreset,
+    /// Lock was already baked into a save file at `weather_clock_load` time.
+    SaveLoad,
+    /// Lock was newly applied while already in free roam (e.g. player used a trainer).
+    ManualFreeRoam,
+}
+
+#[derive(Debug)]
+struct WatchdogState {
+    last_story_rank: i32,
+    just_loaded_save: bool,
+    last_clock_sec_key: i32,
+    last_clock_adv_at: Option<Instant>,
+    last_tick_at: Option<Instant>,
+    lock_origin: LockOrigin,
+    lock_accum_sec: f32,
+    tracked_lock_type: i32,
+    tracked_frozen: u8,
+    logged_manual_skip: bool,
+}
+
+impl Default for WatchdogState {
+    fn default() -> Self {
+        Self {
+            last_story_rank: -2,
+            just_loaded_save: false,
+            last_clock_sec_key: -1,
+            last_clock_adv_at: None,
+            last_tick_at: None,
+            lock_origin: LockOrigin::None,
+            lock_accum_sec: 0.0,
+            tracked_lock_type: -2,
+            tracked_frozen: 0,
+            logged_manual_skip: false,
+        }
+    }
+}
+
+impl WatchdogState {
+    fn on_save_loaded(&mut self) {
+        self.just_loaded_save = true;
+        self.lock_origin = LockOrigin::None;
+        self.lock_accum_sec = 0.0;
+        self.tracked_lock_type = -2;
+        self.tracked_frozen = 0;
+        self.logged_manual_skip = false;
+    }
+
+    /// Evaluates one tick of lock provenance and returns `Some(reason)` if the lock should be released.
+    fn step_lock(
+        &mut self,
+        c: &Config,
+        in_mission_or_preset: bool,
+        has_lock: bool,
+        release_in_flight: bool,
+        script_trans_active: bool,
+        force_type: i32,
+        frozen: u8,
+        clock_running: bool,
+        elapsed_sec: f32,
+    ) -> (Option<&'static str>, bool) {
+        if !c.watchdog || !has_lock {
+            self.just_loaded_save = false;
+            self.lock_origin = LockOrigin::None;
+            self.lock_accum_sec = 0.0;
+            self.tracked_lock_type = -2;
+            self.tracked_frozen = 0;
+            self.logged_manual_skip = false;
+            return (None, false);
+        }
+
+        if in_mission_or_preset {
+            self.just_loaded_save = false;
+            self.lock_origin = LockOrigin::MissionOrPreset;
+            self.lock_accum_sec = 0.0;
+            self.tracked_lock_type = force_type;
+            self.tracked_frozen = frozen;
+            self.logged_manual_skip = false;
+            return (None, false);
+        }
+
+        // We are in free roam with `has_lock == true`.
+        let lock_changed = force_type != self.tracked_lock_type || frozen != self.tracked_frozen;
+        if self.just_loaded_save {
+            self.just_loaded_save = false;
+            self.lock_origin = LockOrigin::SaveLoad;
+            self.lock_accum_sec = 0.0;
+            self.tracked_lock_type = force_type;
+            self.tracked_frozen = frozen;
+            self.logged_manual_skip = false;
+        } else if self.lock_origin == LockOrigin::None || lock_changed {
+            // A brand-new lock (or changed weather ID) appeared while already in free roam -> trainer / manual!
+            self.lock_origin = LockOrigin::ManualFreeRoam;
+            self.lock_accum_sec = 0.0;
+            self.tracked_lock_type = force_type;
+            self.tracked_frozen = frozen;
+            self.logged_manual_skip = false;
+        }
+
+        if release_in_flight || script_trans_active {
+            self.lock_accum_sec = 0.0;
+            return (None, false);
+        }
+
+        let (target_sec, reason) = match self.lock_origin {
+            LockOrigin::MissionOrPreset => (c.post_mission_grace_sec, "post-mission orphaned lock"),
+            LockOrigin::SaveLoad => (c.post_load_grace_sec, "save-loaded stuck lock"),
+            LockOrigin::ManualFreeRoam => {
+                if c.freeroam_manual_timeout_sec <= 0.0 {
+                    let log_now = !self.logged_manual_skip;
+                    self.logged_manual_skip = true;
+                    return (None, log_now);
+                }
+                (c.freeroam_manual_timeout_sec, "manual free-roam timeout")
+            }
+            LockOrigin::None => return (None, false),
+        };
+
+        if clock_running {
+            self.lock_accum_sec += elapsed_sec;
+            if self.lock_accum_sec >= target_sec {
+                self.lock_origin = LockOrigin::None;
+                self.lock_accum_sec = 0.0;
+                self.tracked_lock_type = -2;
+                self.tracked_frozen = 0;
+                self.logged_manual_skip = false;
+                return (Some(reason), false);
+            }
+        }
+        (None, false)
+    }
+}
+
 static BASE_ADDR: AtomicUsize = AtomicUsize::new(0);
-// Keep the trampoline arena alive for the lifetime of the process.
 static ARENA: OnceLock<Mutex<TrampolineArena>> = OnceLock::new();
 
 static ORIG_CLEAR_WEATHER_PERSIST: AtomicUsize = AtomicUsize::new(0);
@@ -105,7 +355,6 @@ static ORIG_RESET_WEATHER_OVERRIDES: AtomicUsize = AtomicUsize::new(0);
 static ORIG_FIND_WEATHER_IN_SEASON: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_PREV_DAY_PATTERN: AtomicUsize = AtomicUsize::new(0);
 static ORIG_UPDATE_DYNAMIC: AtomicUsize = AtomicUsize::new(0);
-static ORIG_WEATHER_CLOCK_SAVE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_WEATHER_CLOCK_LOAD: AtomicUsize = AtomicUsize::new(0);
 
 static DAY0_WRAPS_FIXED: AtomicU32 = AtomicU32::new(0);
@@ -118,39 +367,6 @@ struct RuntimeSeasonMap {
 }
 
 static SEASON_MAP: OnceLock<RuntimeSeasonMap> = OnceLock::new();
-
-struct WatchdogState {
-    last_story_rank: i32,
-    prev_on_mission: u8,
-    prev_active_presets: u32,
-    mission_ended_at: Option<Instant>,
-    last_save_at: Option<Instant>,
-    last_clock_sec_key: i32,
-    last_clock_adv_at: Option<Instant>,
-    last_tick_at: Option<Instant>,
-    lock_accum_sec: f32,
-    tracked_lock_type: i32,
-    tracked_frozen: u8,
-}
-
-impl Default for WatchdogState {
-    fn default() -> Self {
-        Self {
-            last_story_rank: -2,
-            prev_on_mission: 0,
-            prev_active_presets: 0,
-            mission_ended_at: None,
-            last_save_at: None,
-            last_clock_sec_key: -1,
-            last_clock_adv_at: None,
-            last_tick_at: None,
-            lock_accum_sec: 0.0,
-            tracked_lock_type: -2,
-            tracked_frozen: 0,
-        }
-    }
-}
-
 static WATCHDOG: OnceLock<Mutex<WatchdogState>> = OnceLock::new();
 
 fn watchdog() -> &'static Mutex<WatchdogState> {
@@ -176,6 +392,14 @@ struct SeasonDayState {
     cycle_idx: u32,
     season_idx: u32,
     day_idx: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WeatherEvalOut {
+    prev_type: u32,
+    next_type: u32,
+    interp: f32,
 }
 
 #[repr(C)]
@@ -254,6 +478,12 @@ unsafe fn condition_is_active(b: usize, hash: u32) -> bool {
     f(hash) != 0
 }
 
+unsafe fn eval_dynamic_at_date(b: usize, dt: *mut DateTime, sd: *mut SeasonDayState, out: *mut WeatherEvalOut) {
+    let f: extern "system" fn(*mut DateTime, *mut SeasonDayState, *mut WeatherEvalOut) -> u64 =
+        unsafe { std::mem::transmute(b + CALL_EVAL_DYNAMIC_AT_DATE) };
+    f(dt, sd, out);
+}
+
 unsafe fn set_weather_cycle_season(b: usize, season_set_hash: u32, cycle_hash: u32) {
     let f: extern "system" fn(u32, u32) = unsafe { std::mem::transmute(b + CALL_SET_WEATHER_CYCLE_SEASON) };
     f(season_set_hash, cycle_hash);
@@ -262,6 +492,11 @@ unsafe fn set_weather_cycle_season(b: usize, season_set_hash: u32, cycle_hash: u
 unsafe fn clear_forced_weather(b: usize) {
     let f: extern "system" fn() -> u64 = unsafe { std::mem::transmute(b + CALL_CLEAR_FORCED_WEATHER) };
     f();
+}
+
+unsafe fn start_overtime_weather(b: usize, type_idx: u32, dur_sec: f32, persist_after: u8) {
+    let f: extern "system" fn(u32, f32, u8) = unsafe { std::mem::transmute(b + CALL_START_OVERTIME_WEATHER) };
+    f(type_idx, dur_sec, persist_after);
 }
 
 unsafe fn add_seconds(b: usize, dt: *mut DateTime, seconds: i32) {
@@ -448,7 +683,6 @@ unsafe fn find_in_season_array_a(b: usize, type_idx: i32, out_day_off: *mut i32,
     false
 }
 
-/// Returns `(story_min_rank, chapter_num)` based on active story condition flags.
 unsafe fn query_story_stage(b: usize) -> (i32, u8) {
     let slots = unsafe { get::<u32>(b + GLOB_STORY_COND_SLOTS) };
     let table = unsafe { get::<usize>(b + GLOB_STORY_COND_TABLE_PTR) };
@@ -464,10 +698,9 @@ unsafe fn query_story_stage(b: usize) -> (i32, u8) {
 }
 
 // ---------------------------------------------------------------------------
-// Detour callbacks (all panic-guarded at FFI boundary)
+// Detour callbacks
 // ---------------------------------------------------------------------------
 
-/// Fix 2a: Runtime `DayPattern` equivalence lookup + non-negative `day_offset`.
 extern "system" fn hook_find_weather_in_season(type_idx: i32, out_day_off: *mut i32, out_time_off: *mut f32) -> u8 {
     let orig: extern "system" fn(i32, *mut i32, *mut f32) -> u8 =
         unsafe { std::mem::transmute(ORIG_FIND_WEATHER_IN_SEASON.load(Ordering::Acquire)) };
@@ -525,7 +758,6 @@ extern "system" fn hook_find_weather_in_season(type_idx: i32, out_day_off: *mut 
     .unwrap_or(initial_ok)
 }
 
-/// Fix 2c: Clear `persist_after_over` when `CLEAR_WEATHER_TYPE_PERSIST` runs mid-overtime.
 extern "system" fn hook_clear_weather_persist() {
     let _ = std::panic::catch_unwind(|| unsafe {
         let b = base();
@@ -542,7 +774,6 @@ extern "system" fn hook_clear_weather_persist() {
     orig();
 }
 
-/// Fix 5: Implement `_RESET_WEATHER_OVERRIDES` cleanup stub.
 extern "system" fn hook_reset_weather_overrides(ctx: usize) -> i64 {
     let orig: extern "system" fn(usize) -> i64 =
         unsafe { std::mem::transmute(ORIG_RESET_WEATHER_OVERRIDES.load(Ordering::Acquire)) };
@@ -577,7 +808,6 @@ extern "system" fn hook_reset_weather_overrides(ctx: usize) -> i64 {
     ret
 }
 
-/// Fix 4: Fix unsigned `(day_idx - 1) % num_days` wraparound on day 0.
 extern "system" fn hook_get_prev_day_pattern(state: *const SeasonDayState) -> usize {
     let orig: extern "system" fn(*const SeasonDayState) -> usize =
         unsafe { std::mem::transmute(ORIG_GET_PREV_DAY_PATTERN.load(Ordering::Acquire)) };
@@ -622,18 +852,6 @@ extern "system" fn hook_get_prev_day_pattern(state: *const SeasonDayState) -> us
     .unwrap_or_else(|_| orig(state))
 }
 
-extern "system" fn hook_weather_clock_save(save_buf: usize) -> i64 {
-    let orig: extern "system" fn(usize) -> i64 =
-        unsafe { std::mem::transmute(ORIG_WEATHER_CLOCK_SAVE.load(Ordering::Acquire)) };
-    let ret = orig(save_buf);
-    let _ = std::panic::catch_unwind(|| {
-        if let Ok(mut wd) = watchdog().lock() {
-            wd.last_save_at = Some(Instant::now());
-        }
-    });
-    ret
-}
-
 extern "system" fn hook_weather_clock_load(save_buf: usize) -> u64 {
     let orig: extern "system" fn(usize) -> u64 =
         unsafe { std::mem::transmute(ORIG_WEATHER_CLOCK_LOAD.load(Ordering::Acquire)) };
@@ -641,15 +859,14 @@ extern "system" fn hook_weather_clock_load(save_buf: usize) -> u64 {
     let _ = std::panic::catch_unwind(|| {
         PENDING_SEASON_SYNC.store(true, Ordering::Release);
         if let Ok(mut wd) = watchdog().lock() {
-            wd.lock_accum_sec = 0.0;
-            wd.mission_ended_at = None;
+            wd.on_save_loaded();
         }
-        log_line("Save loaded: scheduled Story Seasons check");
+        log_line("Save loaded: scheduled Story Seasons & stuck-save-lock check");
     });
     ret
 }
 
-unsafe fn release_weather_lock_on_game_thread(b: usize, reason: &str) {
+unsafe fn release_weather_lock_on_game_thread(b: usize, reason: &str, smooth_sec: f32) {
     unsafe {
         lock_mutex(b);
         let old_force = get::<i32>(b + GLOB_FORCE_TYPE_IDX);
@@ -661,16 +878,40 @@ unsafe fn release_weather_lock_on_game_thread(b: usize, reason: &str) {
         if get::<i32>(b + GLOB_OVER_TYPE_IDX) != -1 && get::<u8>(b + GLOB_PERSIST_AFTER_OVER) == 1 {
             put::<u8>(b + GLOB_PERSIST_AFTER_OVER, 0);
         }
+
+        let mut blended_to: Option<u32> = None;
         if get::<i32>(b + GLOB_FORCE_TYPE_IDX) >= 0 {
-            hook_clear_weather_persist();
-            if get::<i32>(b + GLOB_FORCE_TYPE_IDX) >= 0 && get::<i32>(b + GLOB_OVER_TYPE_IDX) == -1 {
+            // Try a smooth overtime blend into the current scheduled dynamic weather first.
+            let mut clk = get::<DateTime>(b + GLOB_CLOCK);
+            if smooth_sec > 0.5 && weather_tables_ready(b) && clock_is_valid(&clk) {
+                let day_off = get::<i32>(b + GLOB_DAY_OFFSET);
+                let time_off = get::<f32>(b + GLOB_TIME_OFFSET);
+                add_days(b, &mut clk, day_off);
+                add_seconds(b, &mut clk, (time_off * 86_400.0) as i32);
+                let mut sd = SeasonDayState::default();
+                let mut out = WeatherEvalOut::default();
+                eval_dynamic_at_date(b, &mut clk, &mut sd, &mut out);
                 clear_forced_weather(b);
+                start_overtime_weather(b, out.next_type, smooth_sec, 0);
+                blended_to = Some(out.next_type);
+            } else {
+                hook_clear_weather_persist();
+                if get::<i32>(b + GLOB_FORCE_TYPE_IDX) >= 0 && get::<i32>(b + GLOB_OVER_TYPE_IDX) == -1 {
+                    clear_forced_weather(b);
+                }
             }
         }
         unlock_mutex(b);
-        log_line(&format!(
-            "Fix 7: released orphaned weather lock (force=#{old_force}, frozen={old_freeze}) — {reason}"
-        ));
+
+        if let Some(dst) = blended_to {
+            log_line(&format!(
+                "Fix 7: smoothly blending orphaned lock (force=#{old_force}, frozen={old_freeze}) -> dynamic #{dst} over {smooth_sec:.0}s ({reason})"
+            ));
+        } else {
+            log_line(&format!(
+                "Fix 7: released orphaned weather lock (force=#{old_force}, frozen={old_freeze}) — {reason}"
+            ));
+        }
     }
 }
 
@@ -707,8 +948,6 @@ unsafe fn sync_season_on_game_thread(b: usize, target_rank: i32, chapter_num: u8
     }
 }
 
-/// Fix 3b (stale hold timer guard), Fix 6 (Story Seasons chapter sync),
-/// and Fix 7 (free-roam orphaned-lock / freeze watchdog).
 extern "system" fn hook_update_dynamic() {
     let b = base();
 
@@ -745,6 +984,7 @@ extern "system" fn hook_update_dynamic() {
         }
 
         let _ = ensure_season_map(b);
+        let c = cfg();
 
         let cur_ci = get::<u32>(b + GLOB_ACTIVE_CYCLE_IDX);
         let cur_si = get::<u32>(b + GLOB_ACTIVE_SEASON_IDX);
@@ -777,8 +1017,11 @@ extern "system" fn hook_update_dynamic() {
 
         let release_in_flight = rel_pending != 0 || (over_type != -1 && pers_after == 0);
         let script_trans_active = script_prev != -1 && script_next != -1;
+        let in_mission_or_preset = on_mission != 0 || active_presets > 0;
+        let has_lock = force_type >= 0 || frozen != 0;
 
         let mut release_reason: Option<&'static str> = None;
+        let mut log_manual = false;
         let mut sync_target: Option<i32> = None;
 
         if let Ok(mut wd) = watchdog().lock() {
@@ -798,15 +1041,6 @@ extern "system" fn hook_update_dynamic() {
                     .last_clock_adv_at
                     .is_some_and(|t0| now.saturating_duration_since(t0) < CLOCK_RUNNING_WINDOW);
 
-            if (wd.prev_on_mission != 0 && on_mission == 0)
-                || (wd.prev_active_presets > 0 && active_presets == 0)
-            {
-                wd.mission_ended_at = Some(now);
-                wd.lock_accum_sec = 0.0;
-            }
-            wd.prev_on_mission = on_mission;
-            wd.prev_active_presets = active_presets;
-
             if story_min_rank != wd.last_story_rank {
                 if wd.last_story_rank >= 0 && story_min_rank > wd.last_story_rank {
                     PENDING_SEASON_SYNC.store(true, Ordering::Release);
@@ -814,13 +1048,11 @@ extern "system" fn hook_update_dynamic() {
                 wd.last_story_rank = story_min_rank;
             }
 
-            if PENDING_SEASON_SYNC.load(Ordering::Acquire) {
+            if c.story_seasons && PENDING_SEASON_SYNC.load(Ordering::Acquire) {
                 if story_min_rank <= cur_rank {
                     PENDING_SEASON_SYNC.store(false, Ordering::Release);
-                } else if on_mission == 0
-                    && active_presets == 0
-                    && force_type < 0
-                    && frozen == 0
+                } else if !in_mission_or_preset
+                    && !has_lock
                     && over_type == -1
                     && !script_trans_active
                 {
@@ -829,50 +1061,31 @@ extern "system" fn hook_update_dynamic() {
                 }
             }
 
-            let has_lock = force_type >= 0 || frozen != 0;
-            let in_freeroam =
-                on_mission == 0 && active_presets == 0 && !release_in_flight && !script_trans_active;
-            if has_lock && in_freeroam {
-                if force_type != wd.tracked_lock_type || frozen != wd.tracked_frozen {
-                    wd.tracked_lock_type = force_type;
-                    wd.tracked_frozen = frozen;
-                    wd.lock_accum_sec = 0.0;
-                }
-                let recent_mission = wd
-                    .mission_ended_at
-                    .is_some_and(|t0| now.saturating_duration_since(t0) < RECENT_WINDOW);
-                let recent_save = wd
-                    .last_save_at
-                    .is_some_and(|t0| now.saturating_duration_since(t0) < RECENT_WINDOW);
-                let (target_sec, why) = if recent_mission {
-                    (POST_MISSION_GRACE_SEC, "post-mission grace elapsed")
-                } else if recent_save {
-                    (POST_SAVE_GRACE_SEC, "post-save grace elapsed")
-                } else {
-                    (FREEROAM_TIMEOUT_SEC, "free-roam timeout elapsed")
-                };
-                if clock_running {
-                    wd.lock_accum_sec += elapsed_sec;
-                    if wd.lock_accum_sec >= target_sec {
-                        wd.lock_accum_sec = 0.0;
-                        wd.tracked_lock_type = -2;
-                        wd.tracked_frozen = 0;
-                        wd.mission_ended_at = None;
-                        release_reason = Some(why);
-                    }
-                }
-            } else {
-                wd.lock_accum_sec = 0.0;
-                wd.tracked_lock_type = -2;
-                wd.tracked_frozen = 0;
-            }
+            let (rel, manual_note) = wd.step_lock(
+                &c,
+                in_mission_or_preset,
+                has_lock,
+                release_in_flight,
+                script_trans_active,
+                force_type,
+                frozen,
+                clock_running,
+                elapsed_sec,
+            );
+            release_reason = rel;
+            log_manual = manual_note;
         }
 
+        if log_manual {
+            log_line(&format!(
+                "Manual/trainer weather detected in free roam (force=#{force_type}, frozen={frozen}) — keeping active (watchdog hands-off)"
+            ));
+        }
         if let Some(target_rank) = sync_target {
             sync_season_on_game_thread(b, target_rank, chapter_num);
         }
         if let Some(why) = release_reason {
-            release_weather_lock_on_game_thread(b, why);
+            release_weather_lock_on_game_thread(b, why, c.smooth_release_sec);
         }
     });
 }
@@ -984,14 +1197,6 @@ pub unsafe fn install(image_base: usize) {
             orig: &ORIG_UPDATE_DYNAMIC,
         },
         Spec {
-            name: "weather_clock_save",
-            rva: RVA_WEATHER_CLOCK_SAVE,
-            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28],
-            rip_rel: &[],
-            hook: hook_weather_clock_save as *const () as usize,
-            orig: &ORIG_WEATHER_CLOCK_SAVE,
-        },
-        Spec {
             name: "weather_clock_load",
             rva: RVA_WEATHER_CLOCK_LOAD,
             entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
@@ -1027,7 +1232,6 @@ pub unsafe fn install(image_base: usize) {
 
     let mut installed = 0usize;
 
-    // Fix 1: 3-byte surgical patch (`mov r8b, 1` -> `mov r8b, bl` in SET_WEATHER_TYPE)
     match unsafe {
         patch_bytes(
             image_base + RVA_OVERTIME_PERSIST_PATCH,
@@ -1039,7 +1243,6 @@ pub unsafe fn install(image_base: usize) {
         Err(e) => log_line(&format!("[SKIP] overtime_persist_patch: {e}")),
     }
 
-    // Apply all prepared detours
     for p in &prepared {
         match unsafe { patch_bytes(p.target, None, &p.patch_bytes) } {
             Ok(()) => installed += 1,
@@ -1047,7 +1250,94 @@ pub unsafe fn install(image_base: usize) {
         }
     }
 
+    let c = cfg();
     log_line(&format!(
-        "Installed {installed}/8 weather & Story Seasons hooks on title @ {image_base:#x} (PE {ts:#010x}; 4 companion hooks already active in cnf.exe)"
+        "Installed {installed}/7 weather & Story Seasons hooks on title @ {image_base:#x} (PE {ts:#010x}; story_seasons={}, watchdog={}, manual_timeout={}s, smooth_release={}s)",
+        c.story_seasons,
+        c.watchdog,
+        c.freeroam_manual_timeout_sec,
+        c.smooth_release_sec
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_trainer_weather_in_freeroam_is_kept_indefinitely() {
+        let c = Config::default();
+        let mut wd = WatchdogState::default();
+
+        // Normal dynamic free roam first
+        assert_eq!(wd.step_lock(&c, false, false, false, false, -1, 0, true, 1.0), (None, false));
+
+        // Player picks Thunderstorm (#43) in ViceMenu while in free roam
+        let (rel, logged) = wd.step_lock(&c, false, true, false, false, 43, 0, true, 1.0);
+        assert_eq!(rel, None);
+        assert!(logged, "logs once when manual trainer weather is detected");
+
+        // Even after 600 seconds of driving & autosaves, manual weather is NOT killed!
+        for _ in 0..600 {
+            let (rel, logged_again) = wd.step_lock(&c, false, true, false, false, 43, 0, true, 1.0);
+            assert_eq!(rel, None);
+            assert!(!logged_again);
+        }
+    }
+
+    #[test]
+    fn orphaned_mission_lock_releases_after_post_mission_grace() {
+        let c = Config::default();
+        let mut wd = WatchdogState::default();
+
+        // Mission sets forced weather #12
+        assert_eq!(wd.step_lock(&c, true, true, false, false, 12, 0, true, 1.0), (None, false));
+        assert_eq!(wd.lock_origin, LockOrigin::MissionOrPreset);
+
+        // Mission ends, lock #12 lingers for 14s -> not yet released
+        for _ in 0..14 {
+            assert_eq!(wd.step_lock(&c, false, true, false, false, 12, 0, true, 1.0), (None, false));
+        }
+        // 15th second -> released!
+        assert_eq!(
+            wd.step_lock(&c, false, true, false, false, 12, 0, true, 1.0),
+            (Some("post-mission orphaned lock"), false)
+        );
+    }
+
+    #[test]
+    fn save_loaded_stuck_lock_releases_after_post_load_grace_unless_trainer_changes_it() {
+        let c = Config::default();
+        let mut wd = WatchdogState::default();
+
+        // Save loads with stuck weather #7
+        wd.on_save_loaded();
+        assert_eq!(wd.step_lock(&c, false, true, false, false, 7, 0, true, 1.0), (None, false));
+        assert_eq!(wd.lock_origin, LockOrigin::SaveLoad);
+
+        for _ in 0..28 {
+            assert_eq!(wd.step_lock(&c, false, true, false, false, 7, 0, true, 1.0), (None, false));
+        }
+        // 30s reached -> heals the save's stuck lock!
+        assert_eq!(
+            wd.step_lock(&c, false, true, false, false, 7, 0, true, 1.0),
+            (Some("save-loaded stuck lock"), false)
+        );
+
+        // Now suppose another save loads with #7, and 5s later player manually picks #43 in trainer:
+        wd.on_save_loaded();
+        assert_eq!(wd.step_lock(&c, false, true, false, false, 7, 0, true, 5.0), (None, false));
+        let (rel, logged) = wd.step_lock(&c, false, true, false, false, 43, 0, true, 1.0);
+        assert_eq!(rel, None);
+        assert!(logged);
+        assert_eq!(wd.lock_origin, LockOrigin::ManualFreeRoam);
+    }
+
+    #[test]
+    fn ini_parser_reads_custom_settings() {
+        let c = parse_ini("story_seasons = 0\nsmooth_release_sec = 40\nfreeroam_manual_timeout_sec = 120\n");
+        assert!(!c.story_seasons);
+        assert_eq!(c.smooth_release_sec, 40.0);
+        assert_eq!(c.freeroam_manual_timeout_sec, 120.0);
+    }
 }

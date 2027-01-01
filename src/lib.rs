@@ -109,8 +109,12 @@ pub extern "system" fn DllMain(module: *mut c_void, reason: u32, _reserved: *mut
         let _ = std::panic::catch_unwind(|| {
             if let Some(own) = module_path(module as usize) {
                 let log = own.with_extension("log");
-                let _ = std::fs::write(&log, "[cnf-weather-fix] v0.1.0 loaded into process\n");
+                let _ = std::fs::write(
+                    &log,
+                    concat!("[cnf-weather-fix] v", env!("CARGO_PKG_VERSION"), " loaded into process\n"),
+                );
                 let _ = LOG_PATH.set(Mutex::new(log));
+                weather::load_or_create_ini(&own.with_extension("ini"));
             }
             unsafe {
                 let ntdll = GetModuleHandleW(wide_null("ntdll.dll").as_ptr());
