@@ -1,0 +1,17 @@
+[package]
+name = "cnf-weather-fix"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Dynamic weather progression and Story Seasons fix for GTA VI 1.0.2.1 on cnf (via cnf-loader)"
+
+[lib]
+name = "cnf_weather_fix"
+crate-type = ["cdylib"]
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = true
+codegen-units = 1
+strip = true
