@@ -1,6 +1,6 @@
 # cnf-weather-fix (Dynamic Weather & Story Seasons for `cnf`)
 
-Standalone native Rust weather & Story Seasons fix for **GTA VI `1.0.2.1`** (PE timestamp `0x6AF783D4`) running under **`cnf`** (verified on `cnf ee424ca0e9`), loaded via [`scarlettdoppler/cnf-loader`](https://github.com/scarlettdoppler/cnf-loader).
+Standalone native Rust weather & Story Seasons fix for some game`** (PE timestamp `0x6AF783D4`) running under **`cnf`** (verified on `cnf ee424ca0e9`), loaded via [`scarlettdoppler/cnf-loader`](https://github.com/scarlettdoppler/cnf-loader).
 
 Contains **zero proprietary game files, extracted tables, or external dependencies** (pure Rust `std` + Win32 FFI). All seasonal weather equivalences and subseason hashes are read dynamically at runtime from the game's own in-memory tables.
 
